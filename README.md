@@ -56,3 +56,12 @@ the app logs AUTO SUMMARY BEGIN/END with all four outcomes. Cancel stops the
 sequence; the sequence also stops if the Activity leaves the foreground.
 Manual mode remains available via Apply / restart reader. No tag commands or
 memory access are performed.
+
+## V4.1 startup responsiveness
+The Activity now opens idle rather than automatically enabling reader mode
+during onResume. Tap Apply / restart reader for a manual test or Run all 4
+connection tests for the automatic matrix. Reader enable/disable and the adapter
+enabled check run on a single background executor, so a slow reader request
+does not directly block UI rendering. NFC still requires the app in foreground.
+The discovery timeout begins after enable returns. Logs distinguish request
+queue, enable duration, discovery and connection duration.

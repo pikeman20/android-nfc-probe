@@ -22,6 +22,8 @@ import android.widget.TextView;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -37,6 +39,9 @@ public final class MainActivity extends Activity {
     private boolean resumed;
     private volatile ReaderSession activeSession;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    // Binder requests may be slow. Serialize start/stop on one worker.
+    private final ExecutorService readerWorker = Executors.newSingleThreadExecutor();
+    private boolean destroyed;
     private static final long AUTO_DISCOVERY_TIMEOUT_MS = 12000;
     private static final long AUTO_RESTART_DELAY_MS = 1000;
     private static final String[] CASE_NAMES = {
@@ -50,7 +55,7 @@ public final class MainActivity extends Activity {
 
     private static final class ReaderSession {
         final int mode;
-        final long startMs = SystemClock.elapsedRealtime();
+        volatile long startMs = SystemClock.elapsedRealtime();
         final AtomicInteger callbacks = new AtomicInteger();
         final int autoCase;
         final AtomicBoolean claimed = new AtomicBoolean();
@@ -65,7 +70,7 @@ public final class MainActivity extends Activity {
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setPadding(24, 48, 24, 24);
         TextView title = new TextView(this);
-        title.setText("NFC Reader Probe V4 — read-only");
+        title.setText("NFC Reader Probe V4.1 — read-only");
         title.setTextSize(20);
         layout.addView(title);
         allTech = new CheckBox(this);
@@ -104,15 +109,14 @@ public final class MainActivity extends Activity {
         scroll.addView(output);
         layout.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
         setContentView(layout);
-        report("NFC Reader Probe V4");
+        report("NFC Reader Probe V4.1");
         report("Adapter present: " + (adapter != null));
     }
 
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
-        report("Activity resumed");
-        startReader();
+        report("Activity resumed; reader idle. Tap Apply or Run all 4 tests.");
     }
 
     @Override protected void onPause() {
@@ -123,12 +127,16 @@ public final class MainActivity extends Activity {
         super.onPause();
     }
 
+    @Override protected void onDestroy() {
+        destroyed = true;
+        readerWorker.shutdown();
+        super.onDestroy();
+    }
+
     private void startReader() {
         if (!resumed || autoRunning) return;
         stopReader();
         if (adapter == null) { report("No NFC adapter"); return; }
-        report("Adapter enabled: " + adapter.isEnabled());
-        if (!adapter.isEnabled()) { report("Turn on NFC in Settings"); return; }
         int flags = NfcAdapter.FLAG_READER_NFC_A;
         if (allTech.isChecked()) {
             flags |= NfcAdapter.FLAG_READER_NFC_B | NfcAdapter.FLAG_READER_NFC_F
@@ -138,20 +146,53 @@ public final class MainActivity extends Activity {
         openReader(mode.getSelectedItemPosition(), flags, -1);
     }
 
-    private ReaderSession openReader(int selectedMode, int flags, int autoCase) {
+    private void openReader(int selectedMode, int flags, int autoCase) {
         ReaderSession session = new ReaderSession(selectedMode, autoCase);
         activeSession = session;
-        try {
-            adapter.enableReaderMode(this, tag -> handleTag(session, tag), flags, null);
-            report("Reader requested; flags=0x" + Integer.toHexString(flags)
-                + "; mode=" + modeName(selectedMode));
-            report("Waiting for test tag...");
-            return session;
-        } catch (RuntimeException ex) {
-            activeSession = null;
-            report("Reader error: " + ex.getClass().getSimpleName());
-            return null;
+        report("Reader request queued; flags=0x" + Integer.toHexString(flags)
+            + "; mode=" + modeName(selectedMode));
+        readerWorker.execute(() -> {
+            if (activeSession != session) return;
+            session.startMs = SystemClock.elapsedRealtime();
+            try {
+                boolean enabled = adapter.isEnabled();
+                if (!enabled) {
+                    handler.post(() -> readerFailed(session, "NFC disabled"));
+                    return;
+                }
+                if (activeSession != session) return;
+                adapter.enableReaderMode(this, tag -> handleTag(session, tag), flags, null);
+                long elapsed = SystemClock.elapsedRealtime() - session.startMs;
+                handler.post(() -> readerReady(session, flags, elapsed));
+            } catch (RuntimeException ex) {
+                long elapsed = SystemClock.elapsedRealtime() - session.startMs;
+                Log.w(TAG, "Reader request error after " + elapsed + " ms", ex);
+                handler.post(() -> readerFailed(session,
+                    ex.getClass().getSimpleName() + " after " + elapsed + " ms"));
+            }
+        });
+    }
+
+    private void readerReady(ReaderSession session, int flags, long elapsed) {
+        if (destroyed || activeSession != session) return;
+        report("Reader requested; flags=0x" + Integer.toHexString(flags)
+            + "; mode=" + modeName(session.mode) + "; enable elapsed=" + elapsed + " ms");
+        if (session.callbacks.get() == 0) report("Waiting for test tag...");
+        if (session.autoCase >= 0) {
+            // Timeout starts after the controller accepts the reader request.
+            handler.postDelayed(() -> {
+                if (activeSession == session && session.claimed.compareAndSet(false, true)) {
+                    completeAuto(session, "NO TAG CALLBACK within " + AUTO_DISCOVERY_TIMEOUT_MS + " ms");
+                }
+            }, AUTO_DISCOVERY_TIMEOUT_MS);
         }
+    }
+
+    private void readerFailed(ReaderSession session, String reason) {
+        if (destroyed || activeSession != session) return;
+        report("Reader error: " + reason);
+        if (session.autoCase >= 0) completeAuto(session, "READER ERROR: " + reason);
+        else stopReader();
     }
 
     private static String modeName(int selectedMode) {
@@ -170,8 +211,8 @@ public final class MainActivity extends Activity {
 
     private void startAuto() {
         if (!resumed || autoRunning) return;
-        if (adapter == null || !adapter.isEnabled()) {
-            report("Automatic tests require NFC enabled");
+        if (adapter == null) {
+            report("Automatic tests require an NFC adapter");
             return;
         }
         stopReader();
@@ -202,18 +243,7 @@ public final class MainActivity extends Activity {
         int flags = NfcAdapter.FLAG_READER_NFC_A;
         if (skip) flags |= NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK;
         report("AUTO CASE " + (index + 1) + "/4: " + CASE_NAMES[index]);
-        ReaderSession session = openReader(selectedMode, flags, index);
-        if (session == null) {
-            advanceAuto(runId, index, "READER ERROR");
-            return;
-        }
-        // Only time out waiting for a callback, never race an in-flight connection.
-        handler.postDelayed(() -> {
-            if (activeSession == session && autoRunId == runId
-                    && session.claimed.compareAndSet(false, true)) {
-                completeAuto(session, "NO TAG CALLBACK within " + AUTO_DISCOVERY_TIMEOUT_MS + " ms");
-            }
-        }, AUTO_DISCOVERY_TIMEOUT_MS);
+        openReader(selectedMode, flags, index);
     }
 
     private void completeAuto(ReaderSession session, String result) {
@@ -242,8 +272,15 @@ public final class MainActivity extends Activity {
         ReaderSession prior = activeSession;
         activeSession = null;
         if (prior != null && adapter != null) {
-            try { adapter.disableReaderMode(this); }
-            catch (RuntimeException ex) { report("Stop error: " + ex.getClass().getSimpleName()); }
+            readerWorker.execute(() -> {
+                try { adapter.disableReaderMode(this); }
+                catch (RuntimeException ex) {
+                    Log.w(TAG, "Stop reader error", ex);
+                    handler.post(() -> {
+                        if (!destroyed) report("Stop error: " + ex.getClass().getSimpleName());
+                    });
+                }
+            });
         }
     }
 

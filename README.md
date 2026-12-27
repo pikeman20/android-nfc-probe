@@ -1,1 +1,27 @@
-# android-nfc-probe
+# Android NFC Probe
+Read-only Android NFC reader-mode diagnostics for the LG G6 (H873) and other
+Android phones. The app reports adapter state, activity lifecycle and discovered
+tag technologies; it does not access card contents or identifiers.
+
+## Build (no Gradle)
+Requires JDK 17, Android SDK platform 35, build-tools 35.0.0, Bash and zip.
+Defaults to ~/jdk17 and ~/Android/Sdk when available.
+
+For upgrades from V1, keep the original APK signing key locally: copy the old
+debug.keystore into this checkout (or set NFC_KEYSTORE to its absolute path).
+If the original alias or passwords differ, set NFC_KEY_ALIAS, NFC_STORE_PASS and
+NFC_KEY_PASS locally. Never commit a signing key.
+
+```sh
+bash build.sh
+adb install -r --no-incremental NFCProbe.apk
+adb shell am start -n lab.nfcprobe/.MainActivity
+adb logcat -T 1 -v time -s NFCProbe
+```
+
+Keep the screen unlocked and the probe activity in the foreground. Test with a
+known working lab tag; remove and re-present the tag after each poll-mode change.
+Use Apply / restart reader to compare NFC-A only, all standard technologies,
+and NDEF-check enabled or disabled. Reader requested is not proof RF polling works.
+
+For subsequent versions, run git pull, then the same build and install commands.

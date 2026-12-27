@@ -84,3 +84,15 @@ nor log levels. Device-side vendor messages depend on the ROM's existing log
 configuration and may not reveal the cause. Stop the collector with Ctrl+C
 after AUTO SUMMARY END, and review the local log for private information
 before sharing. Log files are ignored by Git.
+
+## V4.3 tag profile
+Select Tag profile (metadata only) and Apply / restart reader for a known
+test tag. The profile reports the technology family Android can recognize and
+advertised capacity. With Skip NDEF unchecked, it also reports the cached
+NDEF type and maximum NDEF size, or whether NdefFormatable was enumerated.
+No NDEF payload, identifier or tag memory is read by the app. The NDEF
+discovery performed by Android itself is standard reader discovery.
+
+These properties describe protocol compatibility, not the physical chip
+manufacturer, exact IC model or generation; the profile explicitly reports
+those as UNKNOWN. Compare profiles only as an interoperability diagnostic.

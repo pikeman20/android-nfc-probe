@@ -5,6 +5,8 @@ import android.nfc.NfcAdapter;
 import android.nfc.Tag;
 import android.nfc.tech.MifareClassic;
 import android.nfc.tech.NfcA;
+import android.nfc.tech.Ndef;
+import android.nfc.tech.NdefFormatable;
 import android.nfc.tech.TagTechnology;
 import android.os.Bundle;
 import android.os.Build;
@@ -58,11 +60,12 @@ public final class MainActivity extends Activity {
     private static final class ReaderSession {
         final int id = NEXT_SESSION_ID.incrementAndGet();
         final int mode;
+        final int flags;
         volatile long startMs = SystemClock.elapsedRealtime();
         final AtomicInteger callbacks = new AtomicInteger();
         final int autoCase;
         final AtomicBoolean claimed = new AtomicBoolean();
-        ReaderSession(int mode, int autoCase) { this.mode = mode; this.autoCase = autoCase; }
+        ReaderSession(int mode, int autoCase, int flags) { this.mode = mode; this.autoCase = autoCase; this.flags = flags; }
     }
 
     @Override public void onCreate(Bundle state) {
@@ -73,7 +76,7 @@ public final class MainActivity extends Activity {
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setPadding(24, 48, 24, 24);
         TextView title = new TextView(this);
-        title.setText("NFC Reader Probe V4.2 — read-only");
+        title.setText("NFC Reader Probe V4.3 — read-only");
         title.setTextSize(20);
         layout.addView(title);
         allTech = new CheckBox(this);
@@ -86,7 +89,7 @@ public final class MainActivity extends Activity {
         mode = new Spinner(this);
         ArrayAdapter<String> choices = new ArrayAdapter<>(this,
             android.R.layout.simple_spinner_item,
-            new String[] {"Metadata only", "NfcA connect only", "MifareClassic connect only"});
+            new String[] {"Tag profile (metadata only)", "NfcA connect only", "MifareClassic connect only"});
         choices.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         mode.setAdapter(choices);
         mode.setSelection(METADATA);
@@ -112,7 +115,7 @@ public final class MainActivity extends Activity {
         scroll.addView(output);
         layout.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
         setContentView(layout);
-        report("NFC Reader Probe V4.2");
+        report("NFC Reader Probe V4.3");
         report("Adapter present: " + (adapter != null));
         report("Android API=" + Build.VERSION.SDK_INT + "; release=" + Build.VERSION.RELEASE);
     }
@@ -151,7 +154,7 @@ public final class MainActivity extends Activity {
     }
 
     private void openReader(int selectedMode, int flags, int autoCase) {
-        ReaderSession session = new ReaderSession(selectedMode, autoCase);
+        ReaderSession session = new ReaderSession(selectedMode, autoCase, flags);
         activeSession = session;
         report("session=" + session.id + " Reader request queued; flags=0x" + Integer.toHexString(flags)
             + "; mode=" + modeName(selectedMode));
@@ -209,7 +212,7 @@ public final class MainActivity extends Activity {
     private static String modeName(int selectedMode) {
         if (selectedMode == CONNECT_NFCA) return "NfcA connect only";
         if (selectedMode == CONNECT_MFC) return "MifareClassic connect only";
-        return "Metadata only";
+        return "Tag profile (metadata only)";
     }
 
     private void setAutoControls(boolean running) {
@@ -322,6 +325,7 @@ public final class MainActivity extends Activity {
             }
             if (session.mode == CONNECT_NFCA) result = connectionTest(session, prefix, "NfcA", nfca);
             else if (session.mode == CONNECT_MFC) result = connectionTest(session, prefix, "MifareClassic", mfc);
+            else reportTagProfile(session, prefix, tag, nfca, mfc);
         } catch (RuntimeException ex) {
             result = "ERROR " + ex.getClass().getSimpleName();
             Log.w(TAG, prefix + "Metadata error", ex);
@@ -331,6 +335,38 @@ public final class MainActivity extends Activity {
             final String summary = result;
             runOnUiThread(() -> completeAuto(session, summary));
         }
+    }
+
+    // The Android technology list and cached properties describe compatibility,
+    // not the physical IC manufacturer, model or generation. No unique identifiers,
+    // NDEF payloads, card memory, authentication or commands are collected.
+    private void reportTagProfile(ReaderSession session, String prefix, Tag tag,
+                                  NfcA nfca, MifareClassic mfc) {
+        boolean skip = (session.flags & NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK) != 0;
+        emit(session, prefix + "PROFILE BEGIN; skipNdef=" + skip);
+        if (mfc != null) {
+            emit(session, prefix + "PROFILE compatible family=MIFARE Classic-compatible"
+                + "; Android type=" + typeName(mfc.getType())
+                + "; advertised capacity=" + mfc.getSize() + " bytes");
+        } else if (nfca != null) {
+            emit(session, prefix + "PROFILE compatible family=NFC-A; exact chip not determined");
+        } else {
+            emit(session, prefix + "PROFILE technologies=" + Arrays.toString(tag.getTechList()));
+        }
+        if (skip) {
+            emit(session, prefix + "PROFILE NDEF=not checked (reader flag)");
+        } else {
+            Ndef ndef = Ndef.get(tag);
+            if (ndef != null) {
+                emit(session, prefix + "PROFILE NDEF type=" + ndef.getType()
+                    + "; advertised max NDEF size=" + ndef.getMaxSize() + " bytes");
+            } else {
+                emit(session, prefix + "PROFILE NDEF=not enumerated; NdefFormatable="
+                    + (NdefFormatable.get(tag) != null));
+            }
+        }
+        emit(session, prefix + "PROFILE physical manufacturer/model/generation=UNKNOWN");
+        emit(session, prefix + "PROFILE END");
     }
 
     // Only exercise the public Android transport connection. No tag commands,

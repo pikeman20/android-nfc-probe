@@ -43,3 +43,16 @@ Elapsed since reader request includes the time until the tag is presented;
 it is not RF transaction latency. The connection duration is host API elapsed
 time. Neither metadata nor successful connection establishes a magic-card
 generation or support for arbitrary RF framing.
+
+## V4 automatic connection matrix
+Tap Run all 4 connection tests and hold one known lab tag steady. The app runs
+NFC-A only with each combination of NfcA/MifareClassic connection and the
+Skip NDEF check flag. It closes each connection, stops reader mode, then
+requests a new session after one second. If the tag is not rediscovered, lift
+and re-present it without changing controls. A 12-second discovery timeout
+is recorded as NO TAG CALLBACK, not a connection failure.
+Only one discovery callback is processed per automatic case. On completion
+the app logs AUTO SUMMARY BEGIN/END with all four outcomes. Cancel stops the
+sequence; the sequence also stops if the Activity leaves the foreground.
+Manual mode remains available via Apply / restart reader. No tag commands or
+memory access are performed.

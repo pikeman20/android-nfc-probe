@@ -7,6 +7,8 @@ import android.nfc.tech.MifareClassic;
 import android.nfc.tech.NfcA;
 import android.nfc.tech.TagTechnology;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.WindowManager;
@@ -21,6 +23,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class MainActivity extends Activity {
     private static final String TAG = "NFCProbe";
@@ -33,12 +36,25 @@ public final class MainActivity extends Activity {
     private Spinner mode;
     private boolean resumed;
     private volatile ReaderSession activeSession;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private static final long AUTO_DISCOVERY_TIMEOUT_MS = 12000;
+    private static final long AUTO_RESTART_DELAY_MS = 1000;
+    private static final String[] CASE_NAMES = {
+        "NfcA / Skip NDEF ON", "NfcA / Skip NDEF OFF",
+        "MifareClassic / Skip NDEF ON", "MifareClassic / Skip NDEF OFF"
+    };
+    private final String[] autoResults = new String[CASE_NAMES.length];
+    private boolean autoRunning;
+    private int autoIndex, autoRunId;
+    private Button autoButton, restartButton;
 
     private static final class ReaderSession {
         final int mode;
         final long startMs = SystemClock.elapsedRealtime();
         final AtomicInteger callbacks = new AtomicInteger();
-        ReaderSession(int mode) { this.mode = mode; }
+        final int autoCase;
+        final AtomicBoolean claimed = new AtomicBoolean();
+        ReaderSession(int mode, int autoCase) { this.mode = mode; this.autoCase = autoCase; }
     }
 
     @Override public void onCreate(Bundle state) {
@@ -49,7 +65,7 @@ public final class MainActivity extends Activity {
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setPadding(24, 48, 24, 24);
         TextView title = new TextView(this);
-        title.setText("NFC Reader Probe V3 — read-only");
+        title.setText("NFC Reader Probe V4 — read-only");
         title.setTextSize(20);
         layout.addView(title);
         allTech = new CheckBox(this);
@@ -67,10 +83,17 @@ public final class MainActivity extends Activity {
         mode.setAdapter(choices);
         mode.setSelection(METADATA);
         layout.addView(mode);
-        Button restart = new Button(this);
-        restart.setText("Apply / restart reader");
-        restart.setOnClickListener(v -> startReader());
-        layout.addView(restart);
+        restartButton = new Button(this);
+        restartButton.setText("Apply / restart reader");
+        restartButton.setOnClickListener(v -> startReader());
+        layout.addView(restartButton);
+        autoButton = new Button(this);
+        autoButton.setText("Run all 4 connection tests");
+        autoButton.setOnClickListener(v -> {
+            if (autoRunning) cancelAuto();
+            else startAuto();
+        });
+        layout.addView(autoButton);
         Button clear = new Button(this);
         clear.setText("Clear display");
         clear.setOnClickListener(v -> output.setText(""));
@@ -81,7 +104,7 @@ public final class MainActivity extends Activity {
         scroll.addView(output);
         layout.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
         setContentView(layout);
-        report("NFC Reader Probe V3");
+        report("NFC Reader Probe V4");
         report("Adapter present: " + (adapter != null));
     }
 
@@ -94,13 +117,14 @@ public final class MainActivity extends Activity {
 
     @Override protected void onPause() {
         resumed = false;
+        if (autoRunning) cancelAuto();
         stopReader();
         report("Activity paused");
         super.onPause();
     }
 
     private void startReader() {
-        if (!resumed) return;
+        if (!resumed || autoRunning) return;
         stopReader();
         if (adapter == null) { report("No NFC adapter"); return; }
         report("Adapter enabled: " + adapter.isEnabled());
@@ -111,17 +135,107 @@ public final class MainActivity extends Activity {
                   | NfcAdapter.FLAG_READER_NFC_V;
         }
         if (skipNdef.isChecked()) flags |= NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK;
-        ReaderSession session = new ReaderSession(mode.getSelectedItemPosition());
+        openReader(mode.getSelectedItemPosition(), flags, -1);
+    }
+
+    private ReaderSession openReader(int selectedMode, int flags, int autoCase) {
+        ReaderSession session = new ReaderSession(selectedMode, autoCase);
         activeSession = session;
         try {
             adapter.enableReaderMode(this, tag -> handleTag(session, tag), flags, null);
             report("Reader requested; flags=0x" + Integer.toHexString(flags)
-                + "; mode=" + mode.getSelectedItem());
+                + "; mode=" + modeName(selectedMode));
             report("Waiting for test tag...");
+            return session;
         } catch (RuntimeException ex) {
             activeSession = null;
             report("Reader error: " + ex.getClass().getSimpleName());
+            return null;
         }
+    }
+
+    private static String modeName(int selectedMode) {
+        if (selectedMode == CONNECT_NFCA) return "NfcA connect only";
+        if (selectedMode == CONNECT_MFC) return "MifareClassic connect only";
+        return "Metadata only";
+    }
+
+    private void setAutoControls(boolean running) {
+        autoButton.setText(running ? "Cancel automatic tests" : "Run all 4 connection tests");
+        restartButton.setEnabled(!running);
+        allTech.setEnabled(!running);
+        skipNdef.setEnabled(!running);
+        mode.setEnabled(!running);
+    }
+
+    private void startAuto() {
+        if (!resumed || autoRunning) return;
+        if (adapter == null || !adapter.isEnabled()) {
+            report("Automatic tests require NFC enabled");
+            return;
+        }
+        stopReader();
+        Arrays.fill(autoResults, "NOT RUN");
+        autoRunning = true;
+        autoIndex = 0;
+        int runId = ++autoRunId;
+        setAutoControls(true);
+        report("AUTO START: hold one test tag steady; re-present if discovery stalls.");
+        handler.postDelayed(() -> startAutoCase(runId), AUTO_RESTART_DELAY_MS);
+    }
+
+    private void startAutoCase(int runId) {
+        if (!autoRunning || !resumed || runId != autoRunId) return;
+        if (autoIndex >= CASE_NAMES.length) {
+            autoRunning = false;
+            setAutoControls(false);
+            report("AUTO SUMMARY BEGIN");
+            for (int i = 0; i < CASE_NAMES.length; i++) {
+                report("AUTO " + (i + 1) + "/4 " + CASE_NAMES[i] + ": " + autoResults[i]);
+            }
+            report("AUTO SUMMARY END");
+            return;
+        }
+        final int index = autoIndex;
+        final boolean skip = index % 2 == 0;
+        final int selectedMode = index < 2 ? CONNECT_NFCA : CONNECT_MFC;
+        int flags = NfcAdapter.FLAG_READER_NFC_A;
+        if (skip) flags |= NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK;
+        report("AUTO CASE " + (index + 1) + "/4: " + CASE_NAMES[index]);
+        ReaderSession session = openReader(selectedMode, flags, index);
+        if (session == null) {
+            advanceAuto(runId, index, "READER ERROR");
+            return;
+        }
+        // Only time out waiting for a callback, never race an in-flight connection.
+        handler.postDelayed(() -> {
+            if (activeSession == session && autoRunId == runId
+                    && session.claimed.compareAndSet(false, true)) {
+                completeAuto(session, "NO TAG CALLBACK within " + AUTO_DISCOVERY_TIMEOUT_MS + " ms");
+            }
+        }, AUTO_DISCOVERY_TIMEOUT_MS);
+    }
+
+    private void completeAuto(ReaderSession session, String result) {
+        if (!autoRunning || activeSession != session || session.autoCase != autoIndex) return;
+        advanceAuto(autoRunId, session.autoCase, result);
+    }
+
+    private void advanceAuto(int runId, int index, String result) {
+        if (!autoRunning || runId != autoRunId || index != autoIndex) return;
+        autoResults[index] = result;
+        report("AUTO RESULT " + (index + 1) + "/4 " + CASE_NAMES[index] + ": " + result);
+        stopReader();
+        autoIndex++;
+        handler.postDelayed(() -> startAutoCase(runId), AUTO_RESTART_DELAY_MS);
+    }
+
+    private void cancelAuto() {
+        autoRunning = false;
+        autoRunId++;
+        stopReader();
+        setAutoControls(false);
+        report("AUTO CANCELLED");
     }
 
     private void stopReader() {
@@ -135,6 +249,8 @@ public final class MainActivity extends Activity {
 
     private void handleTag(ReaderSession session, Tag tag) {
         if (activeSession != session) return;
+        if (session.autoCase >= 0 && !session.claimed.compareAndSet(false, true)) return;
+        String result = "METADATA ONLY";
         int n = session.callbacks.incrementAndGet();
         String prefix = "Tag #" + n + ": ";
         emit(session, prefix + Arrays.toString(tag.getTechList())
@@ -151,35 +267,44 @@ public final class MainActivity extends Activity {
                     + "; size=" + mfc.getSize() + " bytes; sectors=" + mfc.getSectorCount()
                     + "; blocks=" + mfc.getBlockCount());
             }
-            if (session.mode == CONNECT_NFCA) connectionTest(session, prefix, "NfcA", nfca);
-            else if (session.mode == CONNECT_MFC) connectionTest(session, prefix, "MifareClassic", mfc);
+            if (session.mode == CONNECT_NFCA) result = connectionTest(session, prefix, "NfcA", nfca);
+            else if (session.mode == CONNECT_MFC) result = connectionTest(session, prefix, "MifareClassic", mfc);
         } catch (RuntimeException ex) {
+            result = "ERROR " + ex.getClass().getSimpleName();
             emit(session, prefix + "Metadata error: " + ex.getClass().getSimpleName());
+        }
+        if (session.autoCase >= 0) {
+            final String summary = result;
+            runOnUiThread(() -> completeAuto(session, summary));
         }
     }
 
     // Only exercise the public Android transport connection. No tag commands,
     // memory reads, authentication, identifiers, writes or emulation.
-    private void connectionTest(ReaderSession session, String prefix, String name, TagTechnology tech) {
-        if (activeSession != session) return;
+    private String connectionTest(ReaderSession session, String prefix, String name, TagTechnology tech) {
+        if (activeSession != session) return "CANCELLED";
         if (tech == null) {
             emit(session, prefix + name + " unavailable");
-            return;
+            return "UNAVAILABLE";
         }
         long start = SystemClock.elapsedRealtime();
+        String result;
         try {
             tech.connect();
-            emit(session, prefix + name + " connect returned; isConnected=" + tech.isConnected()
-                + "; elapsed=" + (SystemClock.elapsedRealtime() - start) + " ms");
+            boolean connected = tech.isConnected();
+            result = (connected ? "PASS" : "FAIL not connected")
+                + " (" + (SystemClock.elapsedRealtime() - start) + " ms)";
         } catch (IOException | RuntimeException ex) {
-            emit(session, prefix + name + " connect failed: " + ex.getClass().getSimpleName()
-                + "; elapsed=" + (SystemClock.elapsedRealtime() - start) + " ms");
+            result = "FAIL " + ex.getClass().getSimpleName()
+                + " (" + (SystemClock.elapsedRealtime() - start) + " ms)";
         } finally {
             try { tech.close(); }
             catch (IOException | RuntimeException ex) {
                 emit(session, prefix + name + " close error: " + ex.getClass().getSimpleName());
             }
         }
+        emit(session, prefix + name + " connect: " + result);
+        return result;
     }
 
     private static String typeName(int type) {

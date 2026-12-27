@@ -7,6 +7,7 @@ import android.nfc.tech.MifareClassic;
 import android.nfc.tech.NfcA;
 import android.nfc.tech.TagTechnology;
 import android.os.Bundle;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -29,6 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class MainActivity extends Activity {
     private static final String TAG = "NFCProbe";
+    private static final AtomicInteger NEXT_SESSION_ID = new AtomicInteger();
     private static final int METADATA = 0, CONNECT_NFCA = 1, CONNECT_MFC = 2;
 
     private NfcAdapter adapter;
@@ -54,6 +56,7 @@ public final class MainActivity extends Activity {
     private Button autoButton, restartButton;
 
     private static final class ReaderSession {
+        final int id = NEXT_SESSION_ID.incrementAndGet();
         final int mode;
         volatile long startMs = SystemClock.elapsedRealtime();
         final AtomicInteger callbacks = new AtomicInteger();
@@ -70,7 +73,7 @@ public final class MainActivity extends Activity {
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setPadding(24, 48, 24, 24);
         TextView title = new TextView(this);
-        title.setText("NFC Reader Probe V4.1 — read-only");
+        title.setText("NFC Reader Probe V4.2 — read-only");
         title.setTextSize(20);
         layout.addView(title);
         allTech = new CheckBox(this);
@@ -109,8 +112,9 @@ public final class MainActivity extends Activity {
         scroll.addView(output);
         layout.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
         setContentView(layout);
-        report("NFC Reader Probe V4.1");
+        report("NFC Reader Probe V4.2");
         report("Adapter present: " + (adapter != null));
+        report("Android API=" + Build.VERSION.SDK_INT + "; release=" + Build.VERSION.RELEASE);
     }
 
     @Override protected void onResume() {
@@ -149,24 +153,31 @@ public final class MainActivity extends Activity {
     private void openReader(int selectedMode, int flags, int autoCase) {
         ReaderSession session = new ReaderSession(selectedMode, autoCase);
         activeSession = session;
-        report("Reader request queued; flags=0x" + Integer.toHexString(flags)
+        report("session=" + session.id + " Reader request queued; flags=0x" + Integer.toHexString(flags)
             + "; mode=" + modeName(selectedMode));
         readerWorker.execute(() -> {
             if (activeSession != session) return;
             session.startMs = SystemClock.elapsedRealtime();
             try {
+                long stateStart = SystemClock.elapsedRealtime();
                 boolean enabled = adapter.isEnabled();
+                Log.i(TAG, "session=" + session.id + " adapter.isEnabled=" + enabled
+                    + "; elapsed=" + (SystemClock.elapsedRealtime() - stateStart) + " ms");
                 if (!enabled) {
                     handler.post(() -> readerFailed(session, "NFC disabled"));
                     return;
                 }
                 if (activeSession != session) return;
+                long enableStart = SystemClock.elapsedRealtime();
+                Log.i(TAG, "session=" + session.id + " enableReaderMode BEGIN; flags=0x"
+                    + Integer.toHexString(flags));
                 adapter.enableReaderMode(this, tag -> handleTag(session, tag), flags, null);
-                long elapsed = SystemClock.elapsedRealtime() - session.startMs;
+                long elapsed = SystemClock.elapsedRealtime() - enableStart;
+                Log.i(TAG, "session=" + session.id + " enableReaderMode END; elapsed=" + elapsed + " ms");
                 handler.post(() -> readerReady(session, flags, elapsed));
             } catch (RuntimeException ex) {
                 long elapsed = SystemClock.elapsedRealtime() - session.startMs;
-                Log.w(TAG, "Reader request error after " + elapsed + " ms", ex);
+                Log.w(TAG, "session=" + session.id + " Reader request error after " + elapsed + " ms", ex);
                 handler.post(() -> readerFailed(session,
                     ex.getClass().getSimpleName() + " after " + elapsed + " ms"));
             }
@@ -175,7 +186,7 @@ public final class MainActivity extends Activity {
 
     private void readerReady(ReaderSession session, int flags, long elapsed) {
         if (destroyed || activeSession != session) return;
-        report("Reader requested; flags=0x" + Integer.toHexString(flags)
+        report("session=" + session.id + " Reader requested; flags=0x" + Integer.toHexString(flags)
             + "; mode=" + modeName(session.mode) + "; enable elapsed=" + elapsed + " ms");
         if (session.callbacks.get() == 0) report("Waiting for test tag...");
         if (session.autoCase >= 0) {
@@ -190,7 +201,7 @@ public final class MainActivity extends Activity {
 
     private void readerFailed(ReaderSession session, String reason) {
         if (destroyed || activeSession != session) return;
-        report("Reader error: " + reason);
+        report("session=" + session.id + " Reader error: " + reason);
         if (session.autoCase >= 0) completeAuto(session, "READER ERROR: " + reason);
         else stopReader();
     }
@@ -273,9 +284,14 @@ public final class MainActivity extends Activity {
         activeSession = null;
         if (prior != null && adapter != null) {
             readerWorker.execute(() -> {
-                try { adapter.disableReaderMode(this); }
-                catch (RuntimeException ex) {
-                    Log.w(TAG, "Stop reader error", ex);
+                long stopStart = SystemClock.elapsedRealtime();
+                Log.i(TAG, "session=" + prior.id + " disableReaderMode BEGIN");
+                try {
+                    adapter.disableReaderMode(this);
+                    Log.i(TAG, "session=" + prior.id + " disableReaderMode END; elapsed="
+                        + (SystemClock.elapsedRealtime() - stopStart) + " ms");
+                } catch (RuntimeException ex) {
+                    Log.w(TAG, "session=" + prior.id + " Stop reader error", ex);
                     handler.post(() -> {
                         if (!destroyed) report("Stop error: " + ex.getClass().getSimpleName());
                     });
@@ -289,7 +305,7 @@ public final class MainActivity extends Activity {
         if (session.autoCase >= 0 && !session.claimed.compareAndSet(false, true)) return;
         String result = "METADATA ONLY";
         int n = session.callbacks.incrementAndGet();
-        String prefix = "Tag #" + n + ": ";
+        String prefix = "session=" + session.id + " Tag #" + n + ": ";
         emit(session, prefix + Arrays.toString(tag.getTechList())
             + "; elapsed since reader request=" + (SystemClock.elapsedRealtime() - session.startMs) + " ms");
         try {
@@ -308,6 +324,7 @@ public final class MainActivity extends Activity {
             else if (session.mode == CONNECT_MFC) result = connectionTest(session, prefix, "MifareClassic", mfc);
         } catch (RuntimeException ex) {
             result = "ERROR " + ex.getClass().getSimpleName();
+            Log.w(TAG, prefix + "Metadata error", ex);
             emit(session, prefix + "Metadata error: " + ex.getClass().getSimpleName());
         }
         if (session.autoCase >= 0) {
@@ -326,17 +343,37 @@ public final class MainActivity extends Activity {
         }
         long start = SystemClock.elapsedRealtime();
         String result;
+        String stage = "connect";
+        Log.i(TAG, prefix + name + ".connect BEGIN; thread=" + Thread.currentThread().getName()
+            + "; uptimeMs=" + start);
         try {
             tech.connect();
+            long connectElapsed = SystemClock.elapsedRealtime() - start;
+            Log.i(TAG, prefix + name + ".connect END; elapsed=" + connectElapsed + " ms");
+            stage = "isConnected";
+            long checkStart = SystemClock.elapsedRealtime();
             boolean connected = tech.isConnected();
+            Log.i(TAG, prefix + name + ".isConnected=" + connected + "; elapsed="
+                + (SystemClock.elapsedRealtime() - checkStart) + " ms");
             result = (connected ? "PASS" : "FAIL not connected")
-                + " (" + (SystemClock.elapsedRealtime() - start) + " ms)";
+                + " (" + connectElapsed + " ms)";
         } catch (IOException | RuntimeException ex) {
-            result = "FAIL " + ex.getClass().getSimpleName()
-                + " (" + (SystemClock.elapsedRealtime() - start) + " ms)";
+            long elapsed = SystemClock.elapsedRealtime() - start;
+            result = "FAIL " + ex.getClass().getSimpleName() + " at " + stage
+                + " (" + elapsed + " ms)";
+            // Full stack and cause chain to the device log, with no tag data.
+            Log.w(TAG, prefix + name + "." + stage + " FAILED; elapsed=" + elapsed
+                + " ms; exception=" + ex.getClass().getName(), ex);
         } finally {
-            try { tech.close(); }
-            catch (IOException | RuntimeException ex) {
+            long closeStart = SystemClock.elapsedRealtime();
+            Log.i(TAG, prefix + name + ".close BEGIN");
+            try {
+                tech.close();
+                Log.i(TAG, prefix + name + ".close END; elapsed="
+                    + (SystemClock.elapsedRealtime() - closeStart) + " ms");
+            } catch (IOException | RuntimeException ex) {
+                Log.w(TAG, prefix + name + ".close FAILED; elapsed="
+                    + (SystemClock.elapsedRealtime() - closeStart) + " ms", ex);
                 emit(session, prefix + name + " close error: " + ex.getClass().getSimpleName());
             }
         }

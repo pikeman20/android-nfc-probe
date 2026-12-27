@@ -65,3 +65,22 @@ enabled check run on a single background executor, so a slow reader request
 does not directly block UI rendering. NFC still requires the app in foreground.
 The discovery timeout begins after enable returns. Logs distinguish request
 queue, enable duration, discovery and connection duration.
+
+## V4.2 connection error diagnostics
+The probe logs the reader session number, adapter state check, enable/disable
+timing, exact connect/isConnected/close call boundaries, and full exception
+stack traces (including causes). The tests still use only the standard
+connection APIs; no tag commands or memory access are performed.
+
+Run the host-side collector before selecting Run all 4 connection tests:
+
+```sh
+./capture-diagnostics.sh | tee nfc-diagnostics.log
+```
+
+The script reads existing Android logcat messages, including app logs and
+selected NFC framework and HAL tags. It changes neither controller settings
+nor log levels. Device-side vendor messages depend on the ROM's existing log
+configuration and may not reveal the cause. Stop the collector with Ctrl+C
+after AUTO SUMMARY END, and review the local log for private information
+before sharing. Log files are ignored by Git.

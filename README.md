@@ -25,3 +25,21 @@ Use Apply / restart reader to compare NFC-A only, all standard technologies,
 and NDEF-check enabled or disabled. Reader requested is not proof RF polling works.
 
 For subsequent versions, run git pull, then the same build and install commands.
+
+## V3 diagnostics
+Start with Metadata only. It reports Android's discovered tag technology list,
+ATQA (bytes as returned by Android), SAK and MIFARE Classic type/size/sector and
+block counts. These are cached protocol metadata, not tag memory contents.
+The app does not log tag identifiers.
+
+For a known lab tag, remove it before changing mode, select either NfcA connect
+only or MifareClassic connect only, tap Apply / restart reader and re-present
+the tag. These modes exercise the ordinary Android technology connection and
+close it immediately. They do not send tag commands, authenticate or write.
+Keep each connection test separate, as closing one technology may disturb the
+current tag session.
+
+Elapsed since reader request includes the time until the tag is presented;
+it is not RF transaction latency. The connection duration is host API elapsed
+time. Neither metadata nor successful connection establishes a magic-card
+generation or support for arbitrary RF framing.
